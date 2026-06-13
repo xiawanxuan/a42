@@ -3,7 +3,7 @@ from sqlalchemy.orm import Session
 from typing import List
 from datetime import datetime    
 
-from app.database.mysql import get_db
+from app.database.mysql import get_db  
 from app.models.sensor import Sensor as SensorModel
 from app.schemas.data import (
     DetectionResponse,
