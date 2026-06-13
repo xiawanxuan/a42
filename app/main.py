@@ -8,10 +8,13 @@ from app.api.sensor import router as sensor_router
 from app.api.ingestion import router as ingestion_router
 from app.api.detection import router as detection_router
 from app.api.query import router as query_router
+from app.api.alert import router as alert_router
+from app.modules.alert.service import alert_push_service
 
 
 def create_tables():
     import app.models.sensor
+    import app.models.alert_config
     Base.metadata.create_all(bind=engine)
 
 
@@ -19,6 +22,7 @@ def create_tables():
 async def lifespan(app: FastAPI):
     create_tables()
     yield
+    alert_push_service.close()
 
 
 app = FastAPI(
@@ -40,6 +44,7 @@ app.include_router(sensor_router, prefix="/api/v1")
 app.include_router(ingestion_router, prefix="/api/v1")
 app.include_router(detection_router, prefix="/api/v1")
 app.include_router(query_router, prefix="/api/v1")
+app.include_router(alert_router, prefix="/api/v1")
 
 
 @app.get("/")

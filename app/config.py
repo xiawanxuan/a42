@@ -25,6 +25,11 @@ class Settings(BaseSettings):
 
     feature_window_size: int = 60
 
+    alert_enabled: bool = True
+    alert_timeout: int = 5
+    alert_max_retries: int = 3
+    alert_retry_delay: float = 1.0
+
     class Config:
         env_file = ".env"
         case_sensitive = False

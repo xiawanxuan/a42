@@ -1,10 +1,14 @@
+import json
+import time
+import threading
 from fastapi import APIRouter, HTTPException, Depends
 from sqlalchemy.orm import Session
-from typing import List
-from datetime import datetime    
+from typing import List, Dict
+from datetime import datetime
 
-from app.database.mysql import get_db  
+from app.database.mysql import get_db
 from app.models.sensor import Sensor as SensorModel
+from app.models.alert_config import AlertConfig as AlertConfigModel
 from app.schemas.data import (
     DetectionResponse,
     AnomalyResult,
@@ -12,8 +16,12 @@ from app.schemas.data import (
 from app.modules.isolation_forest.detector import detector_manager
 from app.modules.data_query.service import data_query_service
 from app.modules.data_ingestion.service import data_ingestion_service
+from app.modules.alert.service import alert_push_service
 
 router = APIRouter(prefix="/detection", tags=["detection"])
+
+_last_alert_time: Dict[str, float] = {}
+_last_alert_lock = threading.Lock()
 
 
 @router.post("/train/{sensor_code}")
@@ -94,6 +102,48 @@ def detect_anomalies(
 
     data_ingestion_service.ingest_batch_with_anomaly(sensor_code, results)
 
+    anomaly_count = sum(1 for r in results if r["is_anomaly"])
+    if anomaly_count > 0:
+        alert_configs = db.query(AlertConfigModel).filter(
+            AlertConfigModel.sensor_code == sensor_code,
+            AlertConfigModel.enabled == True,
+        ).all()
+
+        if alert_configs:
+            sensor_info = {
+                "id": sensor.id,
+                "name": sensor.name,
+                "sensor_type": sensor.sensor_type,
+                "unit": sensor.unit,
+                "location": sensor.location,
+            }
+            now = time.time()
+            for config in alert_configs:
+                try:
+                    headers = None
+                    if config.headers:
+                        try:
+                            headers = json.loads(config.headers)
+                        except json.JSONDecodeError:
+                            pass
+
+                    cooldown_key = f"{sensor_code}:{config.id}"
+                    with _last_alert_lock:
+                        last_time = _last_alert_time.get(cooldown_key, 0.0)
+                        if now - last_time < config.cooldown_seconds:
+                            continue
+                        _last_alert_time[cooldown_key] = now
+
+                    alert_push_service.push_alert_background(
+                        callback_url=config.callback_url,
+                        sensor_code=sensor_code,
+                        anomaly_results=results,
+                        sensor_info=sensor_info,
+                        headers=headers,
+                    )
+                except Exception:
+                    pass
+
     anomaly_results = [
         AnomalyResult(
             sensor_code=sensor_code,
@@ -105,8 +155,6 @@ def detect_anomalies(
         )
         for r in results
     ]
-
-    anomaly_count = sum(1 for r in results if r["is_anomaly"])
 
     return DetectionResponse(
         sensor_code=sensor_code,
