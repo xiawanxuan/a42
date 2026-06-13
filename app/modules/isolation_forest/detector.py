@@ -1,6 +1,7 @@
 import numpy as np
 import pickle
 import os
+import threading
 from typing import List, Dict, Optional, Tuple
 from sklearn.ensemble import IsolationForest
 from datetime import datetime
@@ -25,6 +26,7 @@ class IsolationForestDetector:
         self._model: Optional[IsolationForest] = None
         self._is_trained = False
         self._feature_names: List[str] = []
+        self._lock = threading.Lock()
 
     def _init_model(self) -> IsolationForest:
         return IsolationForest(
@@ -34,20 +36,23 @@ class IsolationForestDetector:
             n_jobs=-1,
         )
 
-    def _extract_feature_matrix(self, features: List[Dict]) -> np.ndarray:
+    def _extract_feature_matrix(
+        self, features: List[Dict], feature_names: Optional[List[str]] = None
+    ) -> Tuple[np.ndarray, List[str]]:
         if not features:
-            return np.array([])
+            return np.array([]), []
 
-        feature_keys = sorted(features[0].keys())
-        exclude_keys = {"window_start_idx", "window_end_idx", "timestamp", "value"}
-        self._feature_names = [k for k in feature_keys if k not in exclude_keys]
+        if feature_names is None:
+            feature_keys = sorted(features[0].keys())
+            exclude_keys = {"window_start_idx", "window_end_idx", "timestamp", "value"}
+            feature_names = [k for k in feature_keys if k not in exclude_keys]
 
         matrix = []
         for f in features:
-            row = [f.get(key, 0.0) for key in self._feature_names]
+            row = [f.get(key, 0.0) for key in feature_names]
             matrix.append(row)
 
-        return np.array(matrix, dtype=float)
+        return np.array(matrix, dtype=float), feature_names
 
     def fit(self, data: List[Dict]) -> bool:
         if len(data) < self.window_size * 2:
@@ -57,29 +62,36 @@ class IsolationForestDetector:
         if not features:
             return False
 
-        X = self._extract_feature_matrix(features)
+        X, feature_names = self._extract_feature_matrix(features)
         if X.shape[0] < 10 or X.shape[1] == 0:
             return False
 
-        self._model = self._init_model()
-        self._model.fit(X)
-        self._is_trained = True
+        model = self._init_model()
+        model.fit(X)
+
+        with self._lock:
+            self._model = model
+            self._feature_names = feature_names
+            self._is_trained = True
         return True
 
     def predict(self, data: List[Dict]) -> List[Dict]:
-        if not self._is_trained or self._model is None:
-            return []
+        with self._lock:
+            if not self._is_trained or self._model is None:
+                return []
+            feature_names = list(self._feature_names)
+            model = self._model
 
         features = self.feature_extractor.extract_batch_features(data)
         if not features:
             return []
 
-        X = self._extract_feature_matrix(features)
+        X, _ = self._extract_feature_matrix(features, feature_names=feature_names)
         if X.shape[0] == 0:
             return []
 
-        predictions = self._model.predict(X)
-        scores = self._model.decision_function(X)
+        predictions = model.predict(X)
+        scores = model.decision_function(X)
 
         results = []
         for i, feature in enumerate(features):
@@ -90,7 +102,7 @@ class IsolationForestDetector:
                 "value": feature.get("value"),
                 "is_anomaly": is_anomaly,
                 "anomaly_score": anomaly_score,
-                "feature_vector": {k: feature[k] for k in self._feature_names if k in feature},
+                "feature_vector": {k: feature[k] for k in feature_names if k in feature},
             }
             results.append(result)
 
@@ -105,14 +117,17 @@ class IsolationForestDetector:
         if feature is None:
             return None
 
-        if not self._is_trained or self._model is None:
-            return None
+        with self._lock:
+            if not self._is_trained or self._model is None:
+                return None
+            feature_names = list(self._feature_names)
+            model = self._model
 
         feature_dict = feature.to_dict()
-        X = np.array([[feature_dict.get(k, 0.0) for k in self._feature_names]])
+        X = np.array([[feature_dict.get(k, 0.0) for k in feature_names]])
 
-        prediction = self._model.predict(X)[0]
-        score = float(self._model.decision_function(X)[0])
+        prediction = model.predict(X)[0]
+        score = float(model.decision_function(X)[0])
 
         return {
             "value": value,
@@ -125,36 +140,38 @@ class IsolationForestDetector:
         return self._is_trained
 
     def save_model(self, filepath: str) -> bool:
-        if not self._is_trained or self._model is None:
-            return False
+        with self._lock:
+            if not self._is_trained or self._model is None:
+                return False
 
-        try:
-            os.makedirs(os.path.dirname(filepath), exist_ok=True)
-            with open(filepath, "wb") as f:
-                pickle.dump(
-                    {
-                        "model": self._model,
-                        "feature_names": self._feature_names,
-                        "window_size": self.window_size,
-                    },
-                    f,
-                )
-            return True
-        except Exception:
-            return False
+            try:
+                os.makedirs(os.path.dirname(filepath), exist_ok=True)
+                with open(filepath, "wb") as f:
+                    pickle.dump(
+                        {
+                            "model": self._model,
+                            "feature_names": self._feature_names,
+                            "window_size": self.window_size,
+                        },
+                        f,
+                    )
+                return True
+            except Exception:
+                return False
 
     def load_model(self, filepath: str) -> bool:
         try:
             with open(filepath, "rb") as f:
                 data = pickle.load(f)
+        except Exception:
+            return False
 
+        with self._lock:
             self._model = data["model"]
             self._feature_names = data["feature_names"]
             self.window_size = data.get("window_size", self.window_size)
             self._is_trained = True
-            return True
-        except Exception:
-            return False
+        return True
 
     def get_model_info(self) -> Dict:
         return {
@@ -170,16 +187,18 @@ class DetectorManager:
     def __init__(self, model_dir: str = "./models"):
         self.model_dir = model_dir
         self._detectors: Dict[str, IsolationForestDetector] = {}
+        self._lock = threading.Lock()
         os.makedirs(self.model_dir, exist_ok=True)
 
     def get_detector(self, sensor_code: str) -> IsolationForestDetector:
-        if sensor_code not in self._detectors:
-            detector = IsolationForestDetector()
-            model_path = os.path.join(self.model_dir, f"{sensor_code}.pkl")
-            if os.path.exists(model_path):
-                detector.load_model(model_path)
-            self._detectors[sensor_code] = detector
-        return self._detectors[sensor_code]
+        with self._lock:
+            if sensor_code not in self._detectors:
+                detector = IsolationForestDetector()
+                model_path = os.path.join(self.model_dir, f"{sensor_code}.pkl")
+                if os.path.exists(model_path):
+                    detector.load_model(model_path)
+                self._detectors[sensor_code] = detector
+            return self._detectors[sensor_code]
 
     def train_detector(self, sensor_code: str, data: List[Dict]) -> bool:
         detector = self.get_detector(sensor_code)
