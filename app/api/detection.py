@@ -1,7 +1,7 @@
 from fastapi import APIRouter, HTTPException, Depends
 from sqlalchemy.orm import Session
 from typing import List
-from datetime import datetime
+from datetime import datetime    
 
 from app.database.mysql import get_db
 from app.models.sensor import Sensor as SensorModel
